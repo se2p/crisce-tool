@@ -24,7 +24,7 @@ import scipy.interpolate as scipy_interpolate
 import xlsxwriter
 from openpyxl import load_workbook
 
-from beamngpy import BeamNGpy, Scenario, Road, Vehicle, setup_logging
+from beamngpy import BeamNGpy, Scenario, Road, Vehicle
 from beamngpy.sensors import Electrics, Camera, Damage, Timer
 
 from PythonRobotics.PathPlanning.CubicSpline.cubic_spline_planner import Spline2D
@@ -942,8 +942,8 @@ class Simulation():
                 veh_iou += iou * 100
                 count   += 20
                 cv2.putText(bbox_image, "IoU: {:.2f}%".format(iou * 100), (10, 0 + count), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-                skt_veh = np.int0(skt_veh)
-                sim_veh = np.int0(sim_veh)
+                skt_veh = np.intp(skt_veh)
+                sim_veh = np.intp(sim_veh)
                 sim_veh = [tuple([temp[0], temp[1]]) for temp in sim_veh]
                 skt_veh = [tuple(temp) for temp in skt_veh]
 
@@ -1065,7 +1065,7 @@ class Simulation():
         # Use ax1 to plot Time efficiency of CRISCE
         df1.plot(kind="bar", ax=ax1, title="Time efficiency of CRISCE")
         # ax1.set_title("Time efficiency of CRISCE")
-        ax1.set_xticklabels(['values '], rotation="0")
+        ax1.set_xticklabels(['values '], rotation=0)
         ax1.set_ylabel("time in seconds")
         extent_1 = self.full_extent(ax1).transformed(fig.dpi_scale_trans.inverted())
         fig.savefig(self.output_folder + '{}_crisce_efficiency.jpg'.format(self.process_number), bbox_inches=extent_1)
@@ -1073,7 +1073,7 @@ class Simulation():
         # Use ax2 to plot Time efficiency of CRISCE without BeamNG execution
         df2.plot(kind="bar", ax=ax2, title="Time efficiency of CRISCE without BeamNG execution")
         # ax2.set_title("Time efficiency of CRISCE without BeamNG execution")
-        ax2.set_xticklabels(['values '], rotation="0")
+        ax2.set_xticklabels(['values '], rotation=0)
         ax2.set_ylabel("time in seconds")
         extent_2 = self.full_extent(ax2).transformed(fig.dpi_scale_trans.inverted())
         fig.savefig(self.output_folder + '{}_crisce_beamng_efficiency.jpg'.format(self.process_number), bbox_inches=extent_2)

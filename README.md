@@ -9,103 +9,96 @@ A video demonstration of the tool is available on [YouTube](https://youtu.be/G8G
 ```
 .
 ├── Datasets
-│   ├── CIREN
-│   └── SYNTH
+│   ├── CIREN
+│   └── SYNTH
 ├── LICENSE
-├── PythonRobotics
+├── PythonRobotics   (git submodule)
 ├── README.md
-├── beamngpy-1.18-py2.py3-none-any.whl
 ├── crisce
 └── requirements.txt
 ```
 
 The `crisce` folder contains the source code of the tool.
-The `Datasets` folder contains the sample accident sketches compatible with the tool: `CIREN` contains sketches from [NHTSA](https://crashviewer.nhtsa.dot.gov/LegacyCIREN/Search); `SYNT` contains synthetic sketches that we manually created from pre-existing car crash simulations in BeamNG.tech.
+The `Datasets` folder contains the sample accident sketches compatible with the tool: `CIREN` contains sketches from [NHTSA](https://crashviewer.nhtsa.dot.gov/LegacyCIREN/Search); `SYNTH` contains synthetic sketches that we manually created from pre-existing car crash simulations in BeamNG.tech.
 
-`beamngpy-1.18-py2.py3-none-any.whl` is the wheel file necessary to manually install `beamngpy` the Python API to BeamNG.tech. Tl;DR: The package available on pypi is broken.
-
-`requirements.txt` lists the python packages needed to install the tool. They are in the usual format accepted by `pip`.
+`requirements.txt` lists the Python packages needed to run the tool, including `beamngpy` (the Python API to BeamNG.tech), which is installed from PyPI. The bundled `beamngpy-1.18` wheel used by earlier versions of CRISCE is no longer needed and has been removed.
 
 ## Dependencies
-CRISCE is a tool written in Python, therefore it requires a working Python installation. Specifically, we tested CRISCE with `Python 3.7.10`
 
-CRISCE uses the BeamNG.tech simulator to run the driving simulations. Therefore, BeamNG.tech must be installed as well. 
+| Component | Version |
+|---|---|
+| Python | 3.11 or newer |
+| BeamNG.tech | v0.40 (tested with v0.40.6.0) |
+| BeamNGpy | 1.37 or newer (`beamngpy>=1.37.0`) |
+| Operating system | Windows or Linux (BeamNG.tech v0.40 ships native Linux binaries in `BinLinux/`) |
 
-> Note: the version of the simulator used by CRISCE is `BeamNG.research v1.7.0.1`
+BeamNG.tech is free for research use and can be requested from BeamNG GmbH by submitting the form at [https://register.beamng.tech/](https://register.beamng.tech/).
 
-BeamNG.tech is free for research use and can be requested to BeamNG.GmbH by submitting the form at the following link: [https://register.beamng.tech/](https://register.beamng.tech/)
-
-> NOTE: BeamNG.tech currently supports only Windows, hence CRISCE cannot be used on other platforms (e.g., Linux/Mac) unless you can resort to full system virtualization. For example, we tested CRISCE using the commercial tool Parallels Desktop running on a Mac Book Pro. Performance will not be the same but at least it gets the job done.
+> **Migration status.** CRISCE runs end-to-end on Python 3.11+, BeamNG.tech v0.40 and BeamNGpy 1.37: `crisce/simulation.py` uses the current BeamNGpy API (e.g. `bng.scenario.load`, `vehicle.sensors.poll()`, `vehicle.ai.set_script`, `bng.camera.set_free`). On CIREN-99817 it reproduces the reference result below (simulation accuracy 68.99 % vs. 69.01 %). The legacy scripts `crisce/crash.py` and `crisce/sensors_output.py` are not used by `app.py` and still target the old BeamNGpy 1.18 API. The original tool was developed against `BeamNG.research v1.7.0.1` and BeamNGpy 1.18.
 
 ## Installation
 
 ### Installing BeamNG.tech
-After successfully registered to [https://register.beamng.tech/](https://register.beamng.tech/), you should receive an email with the instructions to access the software and a registration key (i.e., `tech.key`).
 
-Please download the `BeamNG.research v1.7.0.1` and unzip it somewhere in your system. 
+After registering at [https://register.beamng.tech/](https://register.beamng.tech/), you receive instructions to download the software and a registration key (`tech.key`).
 
-> ATTENTION: BeamNG cannot handle paths with spaces and special characters, so please install it in a location that matches these requirements. We suggest something simple, like `C:\BeamNG.research_v1.7.0.1`.
+Download BeamNG.tech v0.40 and extract it somewhere on your system, then place `tech.key` in that folder (next to `BeamNG.tech.exe` / `BinLinux/`).
 
-We refer to this folder as `<BEAMNG_HOME>`
+> ATTENTION: BeamNG cannot handle paths with spaces or special characters. Use something simple, like `C:\BeamNG.tech.v0.40.6.0` on Windows or `/opt/BeamNG.tech.v0.40.6.0` on Linux.
 
-Store a copy of the `tech.key` file in a folder somewhere in your system and rename this copy to `research.key`. BeamNG use this folder to cache the content and the simulation data. 
+We refer to this folder as `<BEAMNG_HOME>`.
 
-> ATTENTION: BeamNG cannot handle paths with spaces and special characters, so please store the registration file in a location that matches these requirements. We suggest something simple, like `C:\BeamNG_user`.
-
-We refer to this folder as `<BEAMNG_USER>`
+Choose a folder where BeamNG.tech stores its user data (cache, mods and simulation data), e.g. `C:\BeamNG_user` or `~/BeamNG_user`. The same path rules apply. We refer to this folder as `<BEAMNG_USER>`.
 
 ### Installing CRISCE and its Dependencies
 
-We exemplify the installation and usage of CRISCE using Windows Powershell; you can use other systems (e.g., PyCharm) but in that case you need to adapt the commands below.
-
-Before starting, check that you have installed the right version of Python:
+Clone the repository together with the `PythonRobotics` submodule:
 
 ```
-python.exe -V
-    Python 3.7.10
+git clone --recurse-submodules https://github.com/se2p/crisce-tool.git
+cd crisce-tool
 ```
 
-To install CRISCE we suggest creating a virtual environment using `venv`. You can also use `conda` or similar, but in this case you need to adapt the command below to fit your case.
-
-Move to CRISCE's root folder (i.e., where this file is) and create a new virtual environment:
+If you already cloned without `--recurse-submodules`, fetch the submodule with:
 
 ```
-python.exe -m venv .venv
+git submodule update --init
 ```
 
-Activate the virtual environment and upgrade `pip`, `setup tools` and `wheel`.
+Create an isolated Python 3.11 environment. Either use `conda`:
 
 ```
-.venv\Scripts\activate
-py.exe -m pip install --upgrade pip
-pip install setuptools wheel --upgrade
+conda create -n crisce -c conda-forge python=3.11
+conda activate crisce
 ```
 
-Install the python dependencies listed in the `requirements.txt`:
+or `venv`:
 
 ```
+python3.11 -m venv .venv
+source .venv/bin/activate        # Linux / macOS
+.venv\Scripts\activate           # Windows PowerShell
+```
+
+Check the Python version, then upgrade `pip` and install the dependencies listed in `requirements.txt` (this also installs `beamngpy` from PyPI):
+
+```
+python -V
+    Python 3.11.x
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-At this point, we need to install `beamingly` from the provided wheel file:
+Optionally, verify that the installed packages have no conflicts:
 
 ```
-pip install beamngpy-1.18-py2.py3-none-any.whl
+pip check
 ```
-
-Finally, we need to make sure the code of `PythonRobotics` is there:
-
-```
-git submodule init
-git submodule update
-```
-
-At this point, you should be ready to go.
 
 Confirm that CRISCE is installed using the following command from the root folder of this repo:
 
 ```
-py.exe crisce/app.py --help
+python crisce/app.py --help
 ```
 
 This command must produce an output similar to:
@@ -128,14 +121,14 @@ Commands:
 The current release of CRISCE allows to generate a BeamNG simulation of a car crash from a single sketch using the command `generate`. This command accepts several parameters that you can list by invoking:
 
 ```
-py.exe crisce/app.py generate --help
+python crisce/app.py generate --help
 
 Usage: app.py generate [OPTIONS]
 
 Options:
   --accident-sketch PATH        Input accident sketch for generating the
                                 simulation  [required]
-  --dataset-name [CIREN|SYNTH]  Name of the dataset the accident comes from.
+  --dataset-name [ciren|synth]  Name of the dataset the accident comes from.
                                 [required]
   --output-to PATH              Folder to store outputs. It will created if
                                 not present. If omitted we use the accident
@@ -157,7 +150,7 @@ For example, to create a simulation form the following sketch (i.e., CIREN-99817
 you can run the following command (after replacing `<BEAMNG_HOME>` and `<BEAMNG_USER>` with the appropriate values:
 
 ```
-py.exe crisce/app.py generate generate --accident-sketch .\Datasets\CIREN\99817\ --dataset-name CIREN --beamng-home `<BEAMNG_HOME>` --beamng-user <BEAMNG_USER>
+python crisce/app.py generate --accident-sketch ./Datasets/CIREN/99817 --dataset-name ciren --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER>
 ```
 
 To create a simulation form the following synthetic sketch (i.e., fourway_1):
@@ -166,7 +159,7 @@ To create a simulation form the following synthetic sketch (i.e., fourway_1):
 you can run the following command:
 
 ```
-py.exe crisce/app.py generate generate --accident-sketch ./Datasets/SYNTH/fourway_1 --dataset-name SYNTH --beamng-home `<BEAMNG_HOME>` --beamng-user <BEAMNG_USER>
+python crisce/app.py generate --accident-sketch ./Datasets/SYNTH/fourway_1 --dataset-name synth --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER>
 ```
 
 ### Reporting

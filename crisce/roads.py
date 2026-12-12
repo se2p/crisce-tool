@@ -715,7 +715,7 @@ class Roads():
                                                                       number_of_roads=len(large_contours))
 
             for lane_midpoints in small_lane_mids:
-                small_lane = lane_midpoints.astype(np.float)
+                small_lane = lane_midpoints.astype(float)
                 small_lane_midpoints.append(small_lane.tolist())
 
             for ordered_mids in extrapolated_ordered_midpoint:

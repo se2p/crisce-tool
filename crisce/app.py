@@ -175,6 +175,7 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
     # Pass the context of the command down the line
     ctx.ensure_object(dict)
 
+    simulation = None
     try:
         sketch = os.path.join(accident_sketch, "sketch.jpeg")
         if not os.path.exists(sketch):
@@ -419,7 +420,7 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
             json.dump(log, fp, indent=1)
 
     finally:
-        if simulation and simulation is not None:
+        if simulation is not None:
             simulation.close()
 
 

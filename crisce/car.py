@@ -130,7 +130,7 @@ class Car():
                     rect = cv2.minAreaRect(contour)
 
                     box = cv2.boxPoints(rect)
-                    box = np.int0(box)
+                    box = np.intp(box)
                     img = cv2.polylines(image.copy(), [box], True, (0,255,0), 2)
                     
                     temp_img = cv2.rectangle(image.copy(), (x,y), (x + width, y + height), (0,204,255), 2)
@@ -532,7 +532,12 @@ class Car():
             for side in enviro_frame.items():
                 orient_count, oriented_vehicles = self.extractVehicleProjectedSide(v_color, side)
                 vehicles_projection.append([orient_count, side[0], oriented_vehicles])
-            vehicles_projection = np.array(vehicles_projection)
+            # Rows are [count, side, list_of_vehicles]; build an (n, 3) object array explicitly,
+            # as NumPy >= 1.24 no longer creates ragged arrays implicitly.
+            _rows = vehicles_projection
+            vehicles_projection = np.empty((len(_rows), 3), dtype=object)
+            for _i, _row in enumerate(_rows):
+                vehicles_projection[_i, 0], vehicles_projection[_i, 1], vehicles_projection[_i, 2] = _row
             veh_proj_counts  = vehicles_projection[vehicles_projection[:, 0].argsort()][-2:]
             
             ## last vehicles projected side snapshot count is greater than the second last vehicle, if not then switch to distance based calculation. 

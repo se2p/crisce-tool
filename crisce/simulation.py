@@ -1,6 +1,7 @@
 import time
-from beamngpy import BeamNGpy, Scenario, Road, Vehicle
-from beamngpy.sensors import Electrics, Camera, Damage, Timer
+from beamngpy import BeamNGpy, Scenario, Road, Vehicle, angle_to_quat
+from beamngpy.logging import BNGDisconnectedError
+from beamngpy.sensors import Electrics, Damage, Timer
 import matplotlib.pyplot as plt
 from matplotlib.transforms import Bbox
 import numpy as np
@@ -13,7 +14,7 @@ class Simulation():
 
     def __init__(self, vehicles, roads, lane_nodes, kinematics, time_efficiency, output_folder,
                  car_length, car_width, car_length_sim, sketch_type_external, height, width,
-                 crash_impact_model, sampling_frequency=10):
+                 crash_impact_model, sampling_frequency=10, socket_timeout=300.0, max_sim_time=120.0):
         self.crash_analysis_log = dict()
         self.crash_analysis_log["vehicles"] = dict()
         self.crash_analysis_log["roads"] = dict()
@@ -36,81 +37,123 @@ class Simulation():
         self.crash_impact_model = crash_impact_model
         # This decides how frequently (in simulation steps) CRISCE records the state of the simulated vehicles
         self.sampling_frequency = sampling_frequency
+        # Seconds a single request to BeamNG.tech may block before raising TimeoutError
+        # (None blocks forever, as BeamNGpy does by default)
+        self.socket_timeout = socket_timeout
+        # Simulated seconds after which initiateDrive() gives up waiting for a crash
+        self.max_sim_time = max_sim_time
 
     def setupBeamngSimulation(self, file, beamng_port, beamng_home, beamng_user):
         t0 = time.time()
 
-        # TODO Use GLOBAL Constants!
-        # beamng = BeamNGpy('localhost', 64257, home="F:\\BeamNG\\BeamNG.research.v1.7.0.1")
-        beamng = BeamNGpy('localhost', beamng_port, home=beamng_home, user=beamng_user)
-        beamng = beamng.open(launch=True)
-        scenario = Scenario('smallgrid', "{}".format(file))  # 'CRISCE')#
-        # beamng.set_tod()
-        electrics = Electrics()
-        damage = Damage()
-        timer = Timer()
+        beamng = BeamNGpy('localhost', beamng_port, home=beamng_home, user=beamng_user,
+                          socket_timeout=self.socket_timeout)
+        try:
+            # Connects to a running instance on this port, otherwise launches one from beamng_home
+            beamng.open(launch=True)
+        except (TimeoutError, BNGDisconnectedError) as e:
+            beamng.close()  # terminate the process we may have launched
+            raise TimeoutError("Could not connect to BeamNG.tech on port {} (home: {}): {}"
+                               .format(beamng_port, beamng_home, e)) from e
+        # Keep a handle right away, so that close() terminates the simulator if setup fails below
+        self.bng = beamng
 
-        width_of_coverage = self.width * self.car_length_sim / self.car_length
-        distorted_height = self.height * self.car_length_sim / self.car_length
-        lane_midpoints = self.roads["small_lane_midpoints"]
-        orig = lane_midpoints[0][len(lane_midpoints[0]) // 2]
-        # cam_pos = (orig[0] - 5 , self.height - orig[1], width_of_coverage - 20)
-        cam_pos = (orig[0] - 5, distorted_height - orig[1], width_of_coverage)
-        cam_dir = (0, 1, -60)
-        # Real World 3D picture of the crash sketch
-        cam = Camera(cam_pos, cam_dir, 90, (2048, 2048), near_far=(1, 4000), colour=True)
-        scenario.add_camera(cam, 'cam')
-
-        road_id = ['main_road_1', 'main_road_2', 'main_road_3', 'main_road_4', 'main_road_5', 'main_road_6']
-        for i, lane in enumerate(self.lane_nodes):
-            road = Road('track_editor_C_center', rid=road_id[i], interpolate=True)
-            road.nodes.extend(self.lane_nodes[i])
-            scenario.add_road(road)
-
-        for vehicle_color in self.vehicles:
-            self.crash_analysis_log["vehicles"][vehicle_color] = dict()
-            script = self.vehicles[vehicle_color]["trajectories"]["script_trajectory"]
-            angle = self.vehicles[vehicle_color]["vehicle_info"]["0"]["angle_of_car"]
-            orig_pos = self.vehicles[vehicle_color]["snapshots"][0]["center_of_car"]
-            x = orig_pos[0] * self.car_length_sim / self.car_length
-            y = distorted_height - (orig_pos[1] * self.car_length_sim / self.car_length)
-            # print("vehicle", vehicle_color, "postition = ", x, y)
-
-            vehicle = Vehicle("{}_vehicle".format(vehicle_color),
-                              model='etk800',
-                              licence="{}_007".format(vehicle_color),
-                              color=str.capitalize(vehicle_color))
-            scenario.add_vehicle(vehicle, pos=(round(x, 1), round(y, 1), 0), rot=(0, 0, -angle - 90), rot_quat=None)
-            # scenario.add_vehicle(vehicle, pos=( round(script[0]["x"], 3), round(script[0]["y"], 3), 0), rot=(0,0, -angle -90) , rot_quat=None)
-            vehicle.attach_sensor('electrics', electrics)
-            vehicle.attach_sensor("damage", damage)
-            vehicle.attach_sensor("timer", timer)
-            self.crash_analysis_log["vehicles"][vehicle_color]["vehicle"] = vehicle
-
-        scenario.make(beamng)
-
-        # bng.set_steps_per_second(20) #### One second is equal to sps(int) steps per simulation...
-        # bng = beamng.open()
-        beamng.load_scenario(scenario)
-        # After loading, the simulator waits for further input to actually start
-        beamng.start_scenario()
-        # print(scenario._get_prefab())
-
-        # This one on the mac takes ages to complete
-        # TODO Is this necessary?
-        # scenario.update()
-        # frames = scenario.render_cameras()
-        # plt.figure(figsize=(30, 30))
-        # plt.imshow(np.asarray(frames['cam']['colour'].convert('RGB')))
-        # plt.savefig(self.output_folder + '{}_aerial_camera.jpg'.format(self.process_number), dpi=250)
-        # # plt.show()
-        # plt.close()
+        try:
+            scenario = self._buildScenario(file)
+            scenario.make(beamng)
+            beamng.scenario.load(scenario)
+            # After loading, the simulator waits for further input to actually start
+            beamng.scenario.start()
+        except BaseException:
+            self.close()
+            raise
 
         t1 = time.time()
         print("loaded beamng scenario in =", t1 - t0)
         self.time_efficiency["beamng_loaded"] = t1 - t0
-        # self.bng = bng
         return beamng, scenario
+
+    def _buildScenario(self, file):
+        """ Creates the BeamNG scenario (roads, vehicles and their sensors) from the processed sketch. """
+        scenario = Scenario('smallgrid', "{}".format(file))
+        distorted_height = self.height * self.car_length_sim / self.car_length
+
+        road_id = ['main_road_1', 'main_road_2', 'main_road_3', 'main_road_4', 'main_road_5', 'main_road_6']
+        for i, lane in enumerate(self.lane_nodes):
+            road = Road('track_editor_C_center', rid=road_id[i], interpolate=True)
+            # Each node is an (x, y, z, width) tuple
+            road.add_nodes(*lane)
+            scenario.add_road(road)
+
+        for vehicle_color in self.vehicles:
+            self.crash_analysis_log["vehicles"][vehicle_color] = dict()
+            angle = self.vehicles[vehicle_color]["vehicle_info"]["0"]["angle_of_car"]
+            orig_pos = self.vehicles[vehicle_color]["snapshots"][0]["center_of_car"]
+            x = orig_pos[0] * self.car_length_sim / self.car_length
+            y = distorted_height - (orig_pos[1] * self.car_length_sim / self.car_length)
+
+            vehicle = Vehicle("{}_vehicle".format(vehicle_color),
+                              model='etk800',
+                              license="{}_007".format(vehicle_color),
+                              color=vehicle_color)
+            # The legacy `rot` Euler angles (degrees) are now passed as a quaternion.
+            # safe_spawn=False keeps the sketch positions exactly (BeamNGpy would otherwise move
+            # vehicles that overlap), and auto_enter=False keeps the player camera free so that
+            # it does not override aerialViewCamera().
+            scenario.add_vehicle(vehicle,
+                                 pos=(round(x, 1), round(y, 1), 0),
+                                 rot_quat=angle_to_quat((0, 0, -angle - 90)),
+                                 safe_spawn=False,
+                                 auto_enter=False)
+            # Each vehicle needs its own sensor instances
+            vehicle.sensors.attach('electrics', Electrics())
+            vehicle.sensors.attach('damage', Damage())
+            vehicle.sensors.attach('timer', Timer())
+            self.crash_analysis_log["vehicles"][vehicle_color]["vehicle"] = vehicle
+
+        return scenario
+
+    @staticmethod
+    def _pollVehicle(vehicle):
+        """
+        Polls all sensors attached to the vehicle (including the built-in 'state' sensor) and returns
+        them, so that both vehicle.sensors['electrics'|'damage'|'timer'] and vehicle.state are current.
+        """
+        vehicle.sensors.poll()
+        return vehicle.sensors
+
+    @staticmethod
+    def _vehiclePose(vehicle):
+        """
+        Returns the vehicle's (pos, dir, up) from its last polled state as plain (x, y, z) tuples.
+
+        All three are expressed in BeamNG.tech's world frame, which is right-handed with +Z pointing up:
+        `pos` is the position of the vehicle's reference node, `dir` is the unit vector the vehicle's
+        front points to and `up` is the unit vector of its roof. Tuples keep the values JSON-serialisable.
+        """
+        state = vehicle.state
+        return tuple(state['pos']), tuple(state['dir']), tuple(state['up'])
+
+    @staticmethod
+    def _objectRows(rows):
+        """
+        Builds an (n_rows, n_cols) object array from rows that mix scalars with lists/arrays.
+        NumPy >= 1.24 refuses to create such ragged arrays implicitly with np.array(rows).
+        """
+        n_cols = len(rows[0]) if len(rows) else 0
+        table = np.empty((len(rows), n_cols), dtype=object)
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                table[i, j] = value
+        return table
+
+    @staticmethod
+    def _toUnitColor(color):
+        """ Converts a legacy (R, G, B, A) colour with 0-255 RGB channels into BeamNGpy's 0-1 range. """
+        r, g, b, a = color
+        if max(r, g, b) > 1:
+            r, g, b = r / 255, g / 255, b / 255
+        return (r, g, b, a)
 
     def aerialViewCamera(self):
         """ Aerial Camera setup for taking picture and monitoring the crash """
@@ -121,7 +164,7 @@ class Simulation():
         # cam_pos = (orig[0] - 10, self.height - orig[1], width_of_coverage - 20)
         cam_pos = (orig[0], distorted_height - orig[1], width_of_coverage)
         cam_dir = (0, 1, -60)
-        self.bng.set_free_camera(cam_pos, cam_dir)
+        self.bng.camera.set_free(cam_pos, cam_dir)
 
         # # Real World 3D picture of the crash sketch
         # cam = Camera(cam_pos, cam_dir, 80, (2048, 2048), near_far=(1, 4000), colour=True)
@@ -138,8 +181,8 @@ class Simulation():
         # fig = plt.figure(figsize=(20, 17))
         # ax = fig.add_subplot(111)
 
-        road_names_list = list(self.bng.get_roads().keys())
-        road_geometry_edges = [self.bng.get_road_edges(road) for road in road_names_list]
+        road_names_list = list(self.bng.scenario.get_roads().keys())
+        road_geometry_edges = [self.bng.scenario.get_road_edges(road) for road in road_names_list]
         for i, road in enumerate(road_geometry_edges):
             self.crash_analysis_log["roads"][road_names_list[i]] = dict()
 
@@ -275,14 +318,17 @@ class Simulation():
         for vehicle_color in self.vehicles:
             vehicle = self.crash_analysis_log["vehicles"][vehicle_color]["vehicle"]
             self.plot_bbox_rect(plt.gca(), vehicle)
-            vehicle.update_vehicle()
+            self._pollVehicle(vehicle)
+            pos, direction, up = self._vehiclePose(vehicle)
             angle = self.extractingAngleUsingBbox(vehicle)
-            self.crash_analysis_log["vehicles"][vehicle_color]["initial_position"] = vehicle.state['pos']
+            self.crash_analysis_log["vehicles"][vehicle_color]["initial_position"] = pos
             self.crash_analysis_log["vehicles"][vehicle_color]["initial_direction"] = angle
+            self.crash_analysis_log["vehicles"][vehicle_color]["initial_dir_vector"] = direction
+            self.crash_analysis_log["vehicles"][vehicle_color]["initial_up_vector"] = up
             self.crash_analysis_log["vehicles"][vehicle_color]["init_bbox"] = self.getBboxRect(vehicle)[0]
             # self.crash_analysis_log["vehicles"][vehicle_color]["center_of_bbox"]    = self.centerOfRect(self.getBboxRect(vehicle=vehicle)[1],
             #                                                                                             self.getBboxRect(vehicle=vehicle)[2])
-            print(vehicle_color, "vehicle \n\tinitial_positions = ", vehicle.state['pos'])
+            print(vehicle_color, "vehicle \n\tinitial_positions = ", pos)
             print("\tAngle =", angle)
             # self.plot_bbox_rect(plt.gca(), vehicle)
 
@@ -316,14 +362,17 @@ class Simulation():
 
     def initiateDrive(self):
         for vehicle_color in self.vehicles:
-            self.bng.add_debug_line(points=self.vehicles[vehicle_color]["trajectories"]["debug_trajectory"],
-                                    point_colors=self.vehicles[vehicle_color]["trajectories"]["point_colors"],
-                                    spheres=self.vehicles[vehicle_color]["trajectories"]["spheres"],
-                                    sphere_colors=self.vehicles[vehicle_color]["trajectories"]["sphere_colors"],
-                                    cling=True,
-                                    offset=0.1)
-
-        # bng.step(10)
+            trajectories = self.vehicles[vehicle_color]["trajectories"]
+            # The planned trajectory as a polyline plus a sphere per point (legacy add_debug_line)
+            self.bng.debug.add_polyline(coordinates=trajectories["debug_trajectory"],
+                                        rgba_color=self._toUnitColor(trajectories["point_colors"][0]),
+                                        cling=True,
+                                        offset=0.1)
+            self.bng.debug.add_spheres(coordinates=[sphere[:3] for sphere in trajectories["spheres"]],
+                                       radii=[sphere[3] for sphere in trajectories["spheres"]],
+                                       rgba_colors=[self._toUnitColor(c) for c in trajectories["sphere_colors"]],
+                                       cling=True,
+                                       offset=0.1)
 
         #""" AI script must have at least 3 nodes """
 
@@ -338,6 +387,8 @@ class Simulation():
         speed_b = list()
         direction_b = list()
         direction_r = list()
+        up_r = list()
+        up_b = list()
         sim_time_red = list()
         sim_time_blue = list()
 
@@ -345,47 +396,58 @@ class Simulation():
         positions_blue.append(self.crash_analysis_log["vehicles"]["blue"]["initial_position"])
 
         t0 = time.time()
+        # Script nodes are {'x', 'y', 'z', 't'} dicts in world coordinates, 't' in seconds from now
         if (len(self.vehicles["red"]["snapshots"]) > 1):
-            vehicle_red.ai_set_mode('manual')
-            vehicle_red.ai_set_script(self.vehicles["red"]["trajectories"]["script_trajectory"], cling=False)
+            vehicle_red.ai.set_mode('manual')
+            vehicle_red.ai.set_script(self.vehicles["red"]["trajectories"]["script_trajectory"], cling=False)
 
         if (len(self.vehicles["blue"]["snapshots"]) > 1):
-            vehicle_blue.ai_set_mode('manual')
-            vehicle_blue.ai_set_script(self.vehicles["blue"]["trajectories"]["script_trajectory"], cling=False)
+            vehicle_blue.ai.set_mode('manual')
+            vehicle_blue.ai.set_script(self.vehicles["blue"]["trajectories"]["script_trajectory"], cling=False)
 
-        self.bng.set_steps_per_second(160)
-        self.bng.pause()
-        self.bng.display_gui_message("Drive Initiated !!!")
+        # 160 physics steps per simulated second; deterministic mode so that control.step(n)
+        # advances the simulation by exactly n steps while it is paused
+        self.bng.settings.set_steps_per_second(160)
+        self.bng.settings.set_deterministic()
+        self.bng.control.pause()
+        self.bng.ui.display_message("Drive Initiated !!!")
 
-        # time_out = 20
-        while True:
-            # time.sleep(0.1)
-            # Synchs the vehicle's "state" variable with the simulator
-            vehicle_red.update_vehicle()
-            vehicle_blue.update_vehicle()
-            red_bbox.append(self.getBboxRect(vehicle_red)[0])
-            blue_bbox.append(self.getBboxRect(vehicle_blue)[0])
-            red_sensors = self.bng.poll_sensors(vehicle=vehicle_red)
-            blue_sensors = self.bng.poll_sensors(vehicle=vehicle_blue)
-            wheelspeed_r = red_sensors["electrics"]["wheelspeed"] * 3.6
-            wheelspeed_b = blue_sensors["electrics"]["wheelspeed"] * 3.6
-            speed_r.append(red_sensors["electrics"]["wheelspeed"])
-            speed_b.append(blue_sensors["electrics"]["wheelspeed"])
-            direction_r.append(vehicle_red.state['dir'])
-            direction_b.append(vehicle_blue.state['dir'])
-            position_red.append(vehicle_red.state['pos'])
-            positions_blue.append(vehicle_blue.state['pos'])
-            sim_time_red.append(red_sensors["timer"]["time"])
-            sim_time_blue.append(blue_sensors["timer"]["time"])
-            if (red_sensors["damage"]["damage"] != 0 or blue_sensors["damage"][
-                "damage"] != 0):  # or blue_sensors["damage"]["damage"] != 0):
-                print("crashed !!!")
-                if (wheelspeed_r < 7 or wheelspeed_b < 7):
-                    print("vehicles came to halt")
-                    break
-            self.bng.step(self.sampling_frequency)
+        sim_start_time = None
+        try:
+            while True:
+                red_sensors = self._pollVehicle(vehicle_red)
+                blue_sensors = self._pollVehicle(vehicle_blue)
+                red_bbox.append(self.getBboxRect(vehicle_red)[0])
+                blue_bbox.append(self.getBboxRect(vehicle_blue)[0])
+                pos_r, dir_r, upv_r = self._vehiclePose(vehicle_red)
+                pos_b, dir_b, upv_b = self._vehiclePose(vehicle_blue)
+                wheelspeed_r = red_sensors["electrics"]["wheelspeed"] * 3.6
+                wheelspeed_b = blue_sensors["electrics"]["wheelspeed"] * 3.6
+                speed_r.append(red_sensors["electrics"]["wheelspeed"])
+                speed_b.append(blue_sensors["electrics"]["wheelspeed"])
+                direction_r.append(dir_r)
+                direction_b.append(dir_b)
+                up_r.append(upv_r)
+                up_b.append(upv_b)
+                position_red.append(pos_r)
+                positions_blue.append(pos_b)
+                sim_time_red.append(red_sensors["timer"]["time"])
+                sim_time_blue.append(blue_sensors["timer"]["time"])
+                if (red_sensors["damage"]["damage"] != 0 or blue_sensors["damage"]["damage"] != 0):
+                    print("crashed !!!")
+                    if (wheelspeed_r < 7 or wheelspeed_b < 7):
+                        print("vehicles came to halt")
+                        break
 
-        self.bng.resume()
+                if sim_start_time is None:
+                    sim_start_time = red_sensors["timer"]["time"]
+                elif red_sensors["timer"]["time"] - sim_start_time > self.max_sim_time:
+                    raise TimeoutError("The vehicles did not crash and halt within {} simulated seconds"
+                                       .format(self.max_sim_time))
+                self.bng.control.step(self.sampling_frequency)
+        finally:
+            if self.bng is not None and self.bng.connection is not None:
+                self.bng.control.resume()
 
         t1 = time.time()
         print("\nBeamNG scenario executed in =", t1 - t0)
@@ -397,6 +459,8 @@ class Simulation():
         self.crash_analysis_log["vehicles"]["blue"]["simulation_trajectory"] = positions_blue
         self.crash_analysis_log["vehicles"]["red"]["rotations"] = direction_r
         self.crash_analysis_log["vehicles"]["blue"]["rotations"] = direction_b
+        self.crash_analysis_log["vehicles"]["red"]["up_vectors"] = up_r
+        self.crash_analysis_log["vehicles"]["blue"]["up_vectors"] = up_b
         self.crash_analysis_log["vehicles"]["red"]["wheel_speed"] = speed_r
         self.crash_analysis_log["vehicles"]["blue"]["wheel_speed"] = speed_b
         self.crash_analysis_log["vehicles"]["red"]["sim_time"] = sim_time_red
@@ -407,7 +471,7 @@ class Simulation():
         is_crashed = False
         for vehicle_color in self.vehicles:
             vehicle = self.crash_analysis_log["vehicles"][vehicle_color]["vehicle"]
-            vehicle_sensor = self.bng.poll_sensors(vehicle=vehicle)
+            vehicle_sensor = self._pollVehicle(vehicle)
             if (vehicle_sensor["damage"]["damage"] > 0):
                 is_crashed = True
                 # crash_analysis_log["vehicles"][vehicle_color]["simulation_damage"] = dict()
@@ -418,8 +482,6 @@ class Simulation():
         t1 = time.time()
         # print("total time", t1-t0)
         self.time_efficiency["eval_crash_damage"] = t1 - t0
-
-    """1. Quality and Accuracy of Simulated Crash Impact Sides of the Vehicles """
 
     def effectAndAccurayOfSimulation(self):
         t0 = time.time()
@@ -452,7 +514,7 @@ class Simulation():
                 crash_damage.append([diff_per, crash_side, side_values, sim_side_values])
                 # print("crash side calculation", [diff_per, crash_side, side_values, sim_side_values])
 
-            crash_damage = np.array(crash_damage)
+            crash_damage = self._objectRows(crash_damage)
             print("\nCrash values reported by Beamng: \n", crash_damage[crash_damage[:, 0].argsort()][-3:])
             # print("\n crash values", crash_damage)
             crash_damage = crash_damage[crash_damage[:, 0].argsort()][-3:]
@@ -749,7 +811,7 @@ class Simulation():
                     else:
                         continue
 
-                high_iou_values = np.array(high_iou_values)
+                high_iou_values = self._objectRows(high_iou_values)
                 # print("high IoU values = ", high_iou_values)
                 if len(high_iou_values) < 1:
                     continue
@@ -798,8 +860,8 @@ class Simulation():
                 count += 20
                 cv2.putText(bbox_image, "IoU: {:.2f}%".format(iou * 100), (10, 0 + count), cv2.FONT_HERSHEY_SIMPLEX,
                             0.6, (0, 255, 0), 2)
-                skt_veh = np.int0(skt_veh)
-                sim_veh = np.int0(sim_veh)
+                skt_veh = np.intp(skt_veh)
+                sim_veh = np.intp(sim_veh)
                 sim_veh = [tuple([temp[0], temp[1]]) for temp in sim_veh]
                 skt_veh = [tuple(temp) for temp in skt_veh]
 
@@ -927,7 +989,7 @@ class Simulation():
         # Use ax1 to plot Time efficiency of CRISCE
         df1.plot(kind="bar", ax=ax1, title="Time efficiency of CRISCE")
         # ax1.set_title("Time efficiency of CRISCE")
-        ax1.set_xticklabels(['values '], rotation="0")
+        ax1.set_xticklabels(['values '], rotation=0)
         ax1.set_ylabel("time in seconds")
         extent_1 = self.full_extent(ax1).transformed(fig.dpi_scale_trans.inverted())
         fig.savefig(self.output_folder + '{}_crisce_efficiency.jpg'.format(self.process_number), bbox_inches=extent_1)
@@ -935,7 +997,7 @@ class Simulation():
         # Use ax2 to plot Time efficiency of CRISCE without BeamNG execution
         df2.plot(kind="bar", ax=ax2, title="Time efficiency of CRISCE without BeamNG execution")
         # ax2.set_title("Time efficiency of CRISCE without BeamNG execution")
-        ax2.set_xticklabels(['values '], rotation="0")
+        ax2.set_xticklabels(['values '], rotation=0)
         ax2.set_ylabel("time in seconds")
         extent_2 = self.full_extent(ax2).transformed(fig.dpi_scale_trans.inverted())
         fig.savefig(self.output_folder + '{}_crisce_beamng_efficiency.jpg'.format(self.process_number),
@@ -1023,4 +1085,10 @@ class Simulation():
         plt.close()
 
     def close(self):
-        self.bng.close()
+        """ Disconnects from BeamNG.tech and terminates the simulator process (BeamNGpy's quit_on_close). """
+        if self.bng is None:
+            return
+        try:
+            self.bng.close()
+        finally:
+            self.bng = None

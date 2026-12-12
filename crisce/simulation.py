@@ -2,6 +2,7 @@ import time
 from beamngpy import BeamNGpy, Scenario, Road, Vehicle, angle_to_quat
 from beamngpy.logging import BNGDisconnectedError
 from beamngpy.sensors import Electrics, Damage, Timer
+from kinematics import timeAlongRunUp
 import matplotlib.pyplot as plt
 from matplotlib.transforms import Bbox
 import numpy as np
@@ -14,7 +15,7 @@ class Simulation():
 
     def __init__(self, vehicles, roads, lane_nodes, kinematics, time_efficiency, output_folder,
                  car_length, car_width, car_length_sim, sketch_type_external, height, width,
-                 crash_impact_model, sampling_frequency=10, socket_timeout=300.0, max_sim_time=120.0):
+                 crash_impact_model, sampling_frequency=10, socket_timeout=300.0, crash_timeout=10.0):
         self.crash_analysis_log = dict()
         self.crash_analysis_log["vehicles"] = dict()
         self.crash_analysis_log["roads"] = dict()
@@ -40,8 +41,9 @@ class Simulation():
         # Seconds a single request to BeamNG.tech may block before raising TimeoutError
         # (None blocks forever, as BeamNGpy does by default)
         self.socket_timeout = socket_timeout
-        # Simulated seconds after which initiateDrive() gives up waiting for a crash
-        self.max_sim_time = max_sim_time
+        # initiateDrive() gives up when the vehicles have not crashed this many simulated seconds
+        # after the estimated crash time (Kinematics' time_to_impact)
+        self.crash_timeout = crash_timeout
 
     def setupBeamngSimulation(self, file, beamng_port, beamng_home, beamng_user):
         t0 = time.time()
@@ -92,17 +94,25 @@ class Simulation():
             x = orig_pos[0] * self.car_length_sim / self.car_length
             y = distorted_height - (orig_pos[1] * self.car_length_sim / self.car_length)
 
+            rot_quat = angle_to_quat((0, 0, -angle - 90))  # legacy `rot` Euler angles (degrees)
+            kinematics = self.vehicles[vehicle_color].get("kinematics", {})
+            if kinematics.get("spawn_point") is not None:
+                # Moving vehicle: spawn at the start of its run-up, facing along it. With a yaw of g
+                # (degrees, about +Z) a BeamNG vehicle faces (-sin g, -cos g), hence g = atan2(-hx, -hy).
+                x, y = kinematics["spawn_point"]
+                hx, hy = kinematics["spawn_heading"]
+                rot_quat = angle_to_quat((0, 0, math.degrees(math.atan2(-hx, -hy))))
+
             vehicle = Vehicle("{}_vehicle".format(vehicle_color),
                               model='etk800',
                               license="{}_007".format(vehicle_color),
                               color=vehicle_color)
-            # The legacy `rot` Euler angles (degrees) are now passed as a quaternion.
-            # safe_spawn=False keeps the sketch positions exactly (BeamNGpy would otherwise move
+            # safe_spawn=False keeps the planned positions exactly (BeamNGpy would otherwise move
             # vehicles that overlap), and auto_enter=False keeps the player camera free so that
             # it does not override aerialViewCamera().
             scenario.add_vehicle(vehicle,
                                  pos=(round(x, 1), round(y, 1), 0),
-                                 rot_quat=angle_to_quat((0, 0, -angle - 90)),
+                                 rot_quat=rot_quat,
                                  safe_spawn=False,
                                  auto_enter=False)
             # Each vehicle needs its own sensor instances
@@ -289,8 +299,12 @@ class Simulation():
         )
         return midpoint
 
-    def plot_bbox_rect(self, ax, vehicle):
-        bbox, boundary_x, boundary_y = self.getBboxRect(vehicle=vehicle)
+    def plot_bbox_rect(self, ax, vehicle, bbox=None):
+        if bbox is None:
+            bbox, boundary_x, boundary_y = self.getBboxRect(vehicle=vehicle)
+        else:
+            boundary_x = [bbox[k][0] for k in ('front_bottom_left', 'front_bottom_right', 'rear_bottom_right', 'rear_bottom_left')]
+            boundary_y = [bbox[k][1] for k in ('front_bottom_left', 'front_bottom_right', 'rear_bottom_right', 'rear_bottom_left')]
         midpoint = self.centerOfRect(boundary_x, boundary_y)
         print("midpoint = ", midpoint)
 
@@ -307,7 +321,17 @@ class Simulation():
         ax.add_patch(circle)
         ax.add_patch(poly)
 
-    def plotSimulationCrashSketch(self):
+    def _captureVehicleState(self, vehicle):
+        """ Current pose, bounding box and heading angle of a (just polled) vehicle. """
+        pos, direction, up = self._vehiclePose(vehicle)
+        return {"pos": pos, "dir": direction, "up": up, "bbox": self.getBboxRect(vehicle)[0],
+                "angle": self.extractingAngleUsingBbox(vehicle)}
+
+    def plotSimulationCrashSketch(self, states=None):
+        """
+        Records and plots the vehicles' initial state: `states` maps each colour to a state captured with
+        _captureVehicleState() when the vehicle passed its sketch start; without it, the current state.
+        """
         fig = plt.figure(figsize=(30, 20))
         plt.gca().set_aspect("auto")
         plt.axis('off')
@@ -317,15 +341,18 @@ class Simulation():
 
         for vehicle_color in self.vehicles:
             vehicle = self.crash_analysis_log["vehicles"][vehicle_color]["vehicle"]
-            self.plot_bbox_rect(plt.gca(), vehicle)
-            self._pollVehicle(vehicle)
-            pos, direction, up = self._vehiclePose(vehicle)
-            angle = self.extractingAngleUsingBbox(vehicle)
+            if states is None:
+                self._pollVehicle(vehicle)
+                state = self._captureVehicleState(vehicle)
+            else:
+                state = states[vehicle_color]
+            self.plot_bbox_rect(plt.gca(), vehicle, bbox=state["bbox"])
+            pos, angle = state["pos"], state["angle"]
             self.crash_analysis_log["vehicles"][vehicle_color]["initial_position"] = pos
             self.crash_analysis_log["vehicles"][vehicle_color]["initial_direction"] = angle
-            self.crash_analysis_log["vehicles"][vehicle_color]["initial_dir_vector"] = direction
-            self.crash_analysis_log["vehicles"][vehicle_color]["initial_up_vector"] = up
-            self.crash_analysis_log["vehicles"][vehicle_color]["init_bbox"] = self.getBboxRect(vehicle)[0]
+            self.crash_analysis_log["vehicles"][vehicle_color]["initial_dir_vector"] = state["dir"]
+            self.crash_analysis_log["vehicles"][vehicle_color]["initial_up_vector"] = state["up"]
+            self.crash_analysis_log["vehicles"][vehicle_color]["init_bbox"] = state["bbox"]
             # self.crash_analysis_log["vehicles"][vehicle_color]["center_of_bbox"]    = self.centerOfRect(self.getBboxRect(vehicle=vehicle)[1],
             #                                                                                             self.getBboxRect(vehicle=vehicle)[2])
             print(vehicle_color, "vehicle \n\tinitial_positions = ", pos)
@@ -360,6 +387,94 @@ class Simulation():
 
         return (x, y, z, w)
 
+    # ------------------------------------------------------------------------------------------
+    # Arrival synchronisation: keeps both vehicles on course to reach the collision point together
+    # ------------------------------------------------------------------------------------------
+    SYNC_INTERVAL_S = 0.1        # simulated seconds between checks
+    SYNC_TOLERANCE_S = 0.03      # predicted arrival difference that triggers a correction
+    SYNC_STOP_DISTANCE_M = 2.0   # stop correcting when a vehicle is this close to its impact point
+
+    def _initArrivalSync(self):
+        """ Prepares the per-vehicle data used by _synchronizeArrival(); disabled unless both vehicles move. """
+        self._sync = dict()
+        for color in ("red", "blue"):
+            kin = self.vehicles[color].get("kinematics", {})
+            if not kin.get("moving") or kin.get("speed_m_s", 0) <= 0:
+                self._sync = None  # a stationary vehicle: nothing to synchronise
+                return
+            self._sync[color] = {
+                "path": np.asarray(kin["drive_path"], dtype=float),   # run-up followed by the trajectory
+                "s": np.asarray(kin["drive_s"], dtype=float),         # distance from the spawn point
+                "start": 0,
+                "hint": 0,
+                "s_impact": kin["impact_s"],
+                "speed": kin["speed_m_s"],
+                "runup_time": kin["runup_time"],
+                "time_to_impact": kin["time_to_impact"],
+                "delay": 0.0,                            # how much the vehicle's script has been delayed
+            }
+        self._last_sync_time = None
+
+    @staticmethod
+    def _progressAlongPath(entry, pos):
+        """ Distance along the path (from the spawn point) of the projection of `pos`, searching forward. """
+        path, s = entry["path"], entry["s"]
+        p = np.asarray(pos[:2], dtype=float)
+        best = (float("inf"), s[entry["hint"]], entry["hint"])
+        for i in range(max(entry["start"], entry["hint"] - 2), min(len(path) - 1, entry["hint"] + 20)):
+            a, b = path[i], path[i + 1]
+            seg = b - a
+            length2 = float(seg @ seg)
+            u = 0.0 if length2 == 0 else min(1.0, max(0.0, float((p - a) @ seg) / length2))
+            dist = float(np.linalg.norm(p - (a + u * seg)))
+            if dist < best[0]:
+                best = (dist, s[i] + u * (s[i + 1] - s[i]), i)
+        entry["hint"] = best[2]
+        return best[1]
+
+    def _synchronizeArrival(self, now, positions, vehicles):
+        """
+        Predicts when each vehicle will reach its impact point from its actual progress, and delays the
+        script of any vehicle that would arrive early, so that both arrive at the latest predicted time.
+        A vehicle ahead of its script brakes to follow it, so only delays (never speed-ups) are applied.
+        """
+        if not self._sync:
+            return
+        if self._last_sync_time is not None and now - self._last_sync_time < self.SYNC_INTERVAL_S:
+            return
+        self._last_sync_time = now
+
+        predicted, progress = dict(), dict()
+        for color, entry in self._sync.items():
+            s_now = self._progressAlongPath(entry, positions[color])
+            if entry["s_impact"] - s_now < self.SYNC_STOP_DISTANCE_M:
+                self._sync = None  # too close to the collision to correct any more
+                return
+            scheduled = timeAlongRunUp(s_now, entry["speed"], entry["runup_time"]) + entry["delay"]
+            lag = max(now - scheduled, 0.0)
+            predicted[color] = entry["time_to_impact"] + entry["delay"] + lag
+            progress[color] = s_now
+
+        target = max(predicted.values())
+        for color, entry in self._sync.items():
+            if target - predicted[color] <= self.SYNC_TOLERANCE_S:
+                continue
+            # New script from the vehicle's current position, arriving at the impact point at `target`
+            t_impact = timeAlongRunUp(entry["s_impact"], entry["speed"], entry["runup_time"])
+            script = list()
+            for i in range(entry["start"], len(entry["path"])):
+                if entry["s"][i] <= progress[color] + 0.5:
+                    continue
+                t = (target - now) - (t_impact - timeAlongRunUp(entry["s"][i], entry["speed"], entry["runup_time"]))
+                t = max(t, script[-1]["t"] + 0.01 if script else 0.05)
+                script.append({'x': float(entry["path"][i][0]), 'y': float(entry["path"][i][1]), 'z': 0, 't': float(t)})
+            if len(script) < 3:  # BeamNG needs at least 3 nodes
+                continue
+            vehicles[color].ai.set_script(script, cling=False)
+            print("t = {:.2f} s: delaying {} vehicle by {:.2f} s to arrive with the other vehicle at t = {:.2f} s"
+                  .format(now, color, target - predicted[color], target))
+            entry["delay"] = target - entry["time_to_impact"]
+
     def initiateDrive(self):
         for vehicle_color in self.vehicles:
             trajectories = self.vehicles[vehicle_color]["trajectories"]
@@ -392,10 +507,16 @@ class Simulation():
         sim_time_red = list()
         sim_time_blue = list()
 
-        position_red.append(self.crash_analysis_log["vehicles"]["red"]["initial_position"])
-        positions_blue.append(self.crash_analysis_log["vehicles"]["blue"]["initial_position"])
-
         t0 = time.time()
+        # 160 physics steps per simulated second; deterministic mode so that control.step(n)
+        # advances the simulation by exactly n steps while it is paused. Pausing *before* sending
+        # the scripts and velocities makes both vehicles start at the same simulated instant;
+        # otherwise the simulation keeps running in real time between the commands.
+        self.bng.settings.set_steps_per_second(160)
+        self.bng.settings.set_deterministic()
+        self.bng.control.pause()
+        self.bng.ui.display_message("Drive Initiated !!!")
+
         # Script nodes are {'x', 'y', 'z', 't'} dicts in world coordinates, 't' in seconds from now
         if (len(self.vehicles["red"]["snapshots"]) > 1):
             vehicle_red.ai.set_mode('manual')
@@ -405,18 +526,79 @@ class Simulation():
             vehicle_blue.ai.set_mode('manual')
             vehicle_blue.ai.set_script(self.vehicles["blue"]["trajectories"]["script_trajectory"], cling=False)
 
-        # 160 physics steps per simulated second; deterministic mode so that control.step(n)
-        # advances the simulation by exactly n steps while it is paused
-        self.bng.settings.set_steps_per_second(160)
-        self.bng.settings.set_deterministic()
-        self.bng.control.pause()
-        self.bng.ui.display_message("Drive Initiated !!!")
 
+        # Estimated crash time, in simulated seconds after the scripts start
+        estimated_crash_time = max(self.vehicles[color].get("kinematics", {}).get("time_to_impact", 0.0)
+                                   for color in ("red", "blue"))
+        time_limit = estimated_crash_time + self.crash_timeout
+        print("Estimated crash at t = {:.2f} s; giving up at t = {:.2f} s".format(estimated_crash_time, time_limit))
+
+        # The drive is recorded and evaluated only once both vehicles have passed their sketch start
+        # (at full speed), so the run-up does not affect CRISCE's metrics. Each vehicle's initial state is
+        # captured at the sample closest to where it passes its sketch start.
+        runup_time = max(self.vehicles[color].get("kinematics", {}).get("runup_time", 0.0)
+                         for color in ("red", "blue"))
+        start_trackers = dict()
+        for color in ("red", "blue"):
+            kin = self.vehicles[color].get("kinematics", {})
+            if kin.get("drive_path"):
+                start_trackers[color] = {"path": np.asarray(kin["drive_path"], dtype=float),
+                                         "s": np.asarray(kin["drive_s"], dtype=float),
+                                         "start": 0, "hint": 0, "target": kin["runup_length"], "previous": None}
+        initial_states = dict()
+        vehicles_by_color = {"red": vehicle_red, "blue": vehicle_blue}
+        recording = False
+
+        self._initArrivalSync()
         sim_start_time = None
         try:
             while True:
                 red_sensors = self._pollVehicle(vehicle_red)
                 blue_sensors = self._pollVehicle(vehicle_blue)
+                now = red_sensors["timer"]["time"] - (sim_start_time if sim_start_time is not None else
+                                                      red_sensors["timer"]["time"])
+                no_damage_yet = red_sensors["damage"]["damage"] == 0 and blue_sensors["damage"]["damage"] == 0
+                if sim_start_time is not None and no_damage_yet:
+                    self._synchronizeArrival(now,
+                                             {"red": self._vehiclePose(vehicle_red)[0],
+                                              "blue": self._vehiclePose(vehicle_blue)[0]},
+                                             {"red": vehicle_red, "blue": vehicle_blue})
+                if not recording:
+                    for color, vehicle in vehicles_by_color.items():
+                        if color in initial_states:
+                            continue
+                        state = self._captureVehicleState(vehicle)
+                        tracker = start_trackers.get(color)
+                        if tracker is None:  # stationary: already at its sketch position
+                            initial_states[color] = state
+                            continue
+                        progress = self._progressAlongPath(tracker, state["pos"])
+                        if progress >= tracker["target"]:
+                            previous = tracker["previous"]
+                            if previous is not None and tracker["target"] - previous[0] < progress - tracker["target"]:
+                                state = previous[1]
+                            initial_states[color] = state
+                            print("t = {:.2f} s: {} vehicle passed its sketch start at {:.1f} km/h".format(
+                                now, color, (red_sensors if color == "red" else blue_sensors)["electrics"]["wheelspeed"] * 3.6))
+                        else:
+                            tracker["previous"] = (progress, state)
+                    # Safety net: never wait more than 5 s past the planned end of the run-up
+                    if not no_damage_yet or now > runup_time + 5.0:
+                        for color, vehicle in vehicles_by_color.items():
+                            initial_states.setdefault(color, self._captureVehicleState(vehicle))
+                if not recording and len(initial_states) == 2:
+                    # Both vehicles at their sketch start: record the initial state as before the run-up existed
+                    recording = True
+                    print("t = {:.2f} s: run-up finished, recording the drive".format(now))
+                    self.plotSimulationCrashSketch(states=initial_states)
+                    position_red.append(self.crash_analysis_log["vehicles"]["red"]["initial_position"])
+                    positions_blue.append(self.crash_analysis_log["vehicles"]["blue"]["initial_position"])
+                if not recording:
+                    if sim_start_time is None:
+                        sim_start_time = red_sensors["timer"]["time"]
+                    self.bng.control.step(self.sampling_frequency)
+                    continue
+
                 red_bbox.append(self.getBboxRect(vehicle_red)[0])
                 blue_bbox.append(self.getBboxRect(vehicle_blue)[0])
                 pos_r, dir_r, upv_r = self._vehiclePose(vehicle_red)
@@ -441,9 +623,13 @@ class Simulation():
 
                 if sim_start_time is None:
                     sim_start_time = red_sensors["timer"]["time"]
-                elif red_sensors["timer"]["time"] - sim_start_time > self.max_sim_time:
-                    raise TimeoutError("The vehicles did not crash and halt within {} simulated seconds"
-                                       .format(self.max_sim_time))
+                elif red_sensors["timer"]["time"] - sim_start_time > time_limit:
+                    crashed = red_sensors["damage"]["damage"] != 0 or blue_sensors["damage"]["damage"] != 0
+                    raise TimeoutError(
+                        "The vehicles {} within {:.0f} s of the estimated crash time (t = {:.2f} s); "
+                        "stopped the simulation at t = {:.2f} s".format(
+                            "crashed but did not come to a halt" if crashed else "did not crash",
+                            self.crash_timeout, estimated_crash_time, time_limit))
                 self.bng.control.step(self.sampling_frequency)
         finally:
             if self.bng is not None and self.bng.connection is not None:

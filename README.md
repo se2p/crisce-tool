@@ -137,6 +137,15 @@ Options:
                                 [required]
   --beamng-user PATH            User folder of the BeamNG.research simulator
                                 [required]
+  --speed-multiplier FLOAT RANGE  Scales the vehicles' speeds. At 1.0 the
+                                vehicle with the longer path to the collision
+                                point drives at 34 mi/h; the other vehicle's
+                                speed is set so that both reach the collision
+                                point at the same time.  [default: 1.0; x>0]
+  --crash-timeout FLOAT RANGE   Stop the simulation if the vehicles have not
+                                crashed and halted this many simulated seconds
+                                after the estimated crash time.  [default:
+                                10.0; x>0]
   --help                        Show this message and exit.
 ```
 
@@ -161,6 +170,19 @@ you can run the following command:
 ```
 python crisce/app.py generate --accident-sketch ./Datasets/SYNTH/fourway_1 --dataset-name synth --beamng-home <BEAMNG_HOME> --beamng-user <BEAMNG_USER>
 ```
+
+### Vehicle speeds and timing
+
+CRISCE sets the speed of each vehicle so that both reach their position in the crash snapshot at the same moment:
+
+- The vehicle with the longer path (from its first to its crash snapshot) drives at 34 mi/h × `--speed-multiplier`; the other vehicle drives proportionally slower.
+- Each moving vehicle spawns on a straight **run-up** behind its first snapshot, along its sketched heading, and accelerates uniformly (2.5 m/s² for the faster vehicle). Both run-ups take the same time, so both vehicles pass their sketch start at full speed together and then drive at constant speed into the collision, without braking.
+- While the vehicles drive, CRISCE compares their actual progress with the plan and holds back a vehicle that would arrive early.
+- If the vehicles have not crashed `--crash-timeout` simulated seconds after the estimated crash time, the run stops with a `TimeoutError`.
+
+The run-up is not part of the evaluation: the drive is recorded from the moment both vehicles have passed their sketch start, and each vehicle's initial position and orientation are taken when it passes its sketch start. Because the vehicles are moving at that point, the initial orientation is a real measurement (CRISCE requires it to be within 2° of the sketch); in the original CRISCE the vehicles were spawned at the sketch angle, so this criterion was always met. Scores are therefore not directly comparable with the original tool. Multipliers above about 2.0 make the AI drivers lose precision at the resulting speeds and lead to more missed collisions.
+
+`summary.json` additionally reports `speed_multiplier`, `planned_speed_m_s`, `planned_time_to_impact_s`, `planned_impact_point`, `runup_time_s` and `runup_length_m`.
 
 ### Reporting
 

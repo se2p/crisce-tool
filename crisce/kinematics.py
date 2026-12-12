@@ -23,9 +23,38 @@ import scipy.interpolate as scipy_interpolate
 
 show_animation = True
 
+# Speed of the faster vehicle at speed multiplier 1.0. 34 mi/h is the speed the original CRISCE
+# authors found most accurate for the sketches in the dataset.
+BASE_SPEED_MPH = 34
+MPH_TO_M_S = 1609.344 / 3600
+# Each moving vehicle starts on a straight run-up behind its sketch start and accelerates uniformly, so
+# that it reaches its planned speed exactly when it passes its sketch start. The faster vehicle accelerates
+# at this rate; the slower one over the same time, so both pass their sketch start together.
+RUNUP_ACCELERATION_M_S2 = 2.5
+# Spacing of the AI script nodes along the run-up
+RUNUP_NODE_SPACING_M = 2.0
+
+
+def timeAlongRunUp(distance, speed, runup_time):
+    """
+    Time to cover `distance` metres from rest when accelerating uniformly to `speed` over `runup_time`
+    seconds (a run-up of speed * runup_time / 2 metres) and then driving at constant speed.
+    """
+    if speed <= 0:
+        return 0.0
+    runup_length = speed * runup_time / 2
+    if distance <= runup_length:
+        return float(np.sqrt(2 * distance * runup_time / speed))
+    return float(runup_time + (distance - runup_length) / speed)
+
+
 class Kinematics():
     
-    def __init__(self):
+    def __init__(self, speed_multiplier=1.0):
+        if speed_multiplier <= 0:
+            raise ValueError("speed_multiplier must be positive, got {}".format(speed_multiplier))
+        # Scales the base speed of the vehicles (see calTimeStampsForTrajectory)
+        self.speed_multiplier = speed_multiplier
         self.time_efficiency= None
         self.pre_process    = Pre_Processing()
         self.vehicles       = None
@@ -572,150 +601,170 @@ class Kinematics():
         self.time_efficiency["time_stamp_traj"] = t_arc_1-t_arc_0
         
 
+    def _snapshotCenterInSimulation(self, vehicle_color, snapshot_index):
+        """ Centre of the vehicle in the given snapshot, in simulation coordinates (metres). """
+        dims = self.vehicles[vehicle_color]["dimensions"]
+        ratio = dims["car_length_sim"] / dims["car_length"]
+        distorted_height = self.height * self.vehicles["red"]["dimensions"]["car_length_sim"] / \
+            self.vehicles["red"]["dimensions"]["car_length"]
+        center = self.vehicles[vehicle_color]["snapshots"][snapshot_index]["center_of_car"]
+        return np.array([center[0] * ratio, distorted_height - center[1] * ratio])
+
+    @staticmethod
+    def _nearestIndex(trajectory, point, start=0):
+        return start + int(np.argmin(np.sum((trajectory[start:] - point) ** 2, axis=1)))
+
     def calTimeStampsForTrajectory(self):
-        """Kinematics model for calculation of time stamps"""
+        """
+        Kinematics model: chooses a constant speed per vehicle so that both vehicles reach their
+        position in the crash snapshot at the same time, i.e. they meet at the point of collision,
+        without braking or still accelerating at the impact.
+
+        Distances are measured along the trajectory from the vehicle's first snapshot (its sketch start)
+        to its centre in the crash snapshot. The vehicle with the longer distance drives at
+        BASE_SPEED_MPH * speed_multiplier; the other one drives proportionally slower, so both cover their
+        distance in the same time.
+
+        Each moving vehicle spawns behind its sketch start, on a straight run-up along its initial
+        heading, and accelerates uniformly to its speed. Both run-ups take the same time (set by the faster
+        vehicle accelerating at RUNUP_ACCELERATION_M_S2), so both vehicles pass their sketch start at
+        full speed at the same moment and then drive at constant speed into the collision.
+        A vehicle with a single snapshot stays stationary at its sketch position.
+        """
         timestamp_0 = time.time()
+        base_speed_m_s = BASE_SPEED_MPH * MPH_TO_M_S * self.speed_multiplier
+
         for vehicle_color in self.vehicles:
-            ref_color = ["red", "blue"]
-            ref_color.remove(vehicle_color)
-            ref_color = ref_color[0]
-
-            primary_arc_length      = self.vehicles[vehicle_color]["kinematics"]["arc_length"]
-            ref_arc_length          = self.vehicles[ref_color]["kinematics"]["arc_length"]
-            distortory_trajectory   = self.vehicles[vehicle_color]["trajectories"]["distorted_trajectory"]
-
-            arc_lenght_ratio = primary_arc_length / ref_arc_length
-            ## speed of 34 ms/s is ideal for internal validity without any delays as the crash sketches are created using the BeamNG simulator itself
-            ## whereas for external validity the simulation accuaracy is 83.7 percent for speed of 34 or 32 m/s, to increase the overall simulation accuracy and the 
-            ## impact accuracy on the vehicle add delay of the 2.1 meters (i.e. which is the vehicle width) to the vehicle that has the shorter trajectory. This 
-            ## due to the fact that vehicle in the external crash sketches dont have an exact length to width ratio, which eventually disturbs the crash impact 
-            ## accuracy, IOU and the overall simulation accuracy.  
-            speed_mi_hr = 34 # mi/hr #####   30, 32, 34, 36
-                
-            speed_m_s = speed_mi_hr * (1.6 * 1000) * (1 / (60 * 60))
-            
-            ### Difference in the arc length of the trajectories divided by speed in m/s  ==> delay of vehicle with smaller trajectory
-            diff_arc_len_time       = abs(primary_arc_length - ref_arc_length) / speed_m_s
-
-            if(primary_arc_length > 1):
-                # for time travelled by the vehicle within single point
-                veh_traj_total_time = primary_arc_length / speed_m_s
-                #### for 200 points
-                # time_stamp = (veh_traj_total_time + 0) / len(distortory_trajectory)
-                
-                if primary_arc_length > ref_arc_length:
-                    time_stamp = (veh_traj_total_time) / len(distortory_trajectory)
-                else:
-                    # print("vehicle color = ", vehicle_color, "delay = ", diff_arc_len_time)
-                    time_stamp = (veh_traj_total_time + diff_arc_len_time) / len(self.vehicles[ref_color]["trajectories"]["distorted_trajectory"])
-                    # time_stamp = (veh_traj_total_time) / len(distortory_trajectory)
-                # print(trajectory_arc_length, len(distortory_trajectory), speed_m_s, veh_traj_total_time, time_stamp)
+            kinematics = self.vehicles[vehicle_color]["kinematics"]
+            trajectory = self.vehicles[vehicle_color]["trajectories"]["simulation_trajectory"]
+            moving = len(self.vehicles[vehicle_color]["snapshots"]) > 1 and len(trajectory) > 1
+            if moving:
+                steps = np.sqrt(np.sum(np.diff(trajectory, axis=0) ** 2, axis=1))
+                cumulative = np.concatenate([[0.0], np.cumsum(steps)])
+                start_index = self._nearestIndex(trajectory, self._snapshotCenterInSimulation(vehicle_color, 0))
+                # An AI script needs at least 3 nodes
+                start_index = min(start_index, len(trajectory) - 3) if len(trajectory) >= 3 else 0
+                impact_index = self._nearestIndex(trajectory, self._snapshotCenterInSimulation(vehicle_color, -1),
+                                                  start=start_index)
+                kinematics["cumulative_arc_length"] = cumulative.tolist()  # plain list: summary.json stores it
+                kinematics["start_index"] = start_index
+                kinematics["impact_index"] = impact_index
+                kinematics["distance_to_impact"] = float(cumulative[impact_index] - cumulative[start_index])
+                kinematics["impact_point"] = [float(v) for v in trajectory[impact_index]]
             else:
-                primary_arc_length = 1
-                distortory_trajectory = [1]
-                # speed_m_s = 0
-                veh_traj_total_time = 0
-                time_stamp = 0
+                kinematics["cumulative_arc_length"] = [0.0] * len(trajectory)
+                kinematics["start_index"] = 0
+                kinematics["impact_index"] = 0
+                kinematics["distance_to_impact"] = 0.0
+                kinematics["impact_point"] = [float(v) for v in trajectory[0]] if len(trajectory) else None
+            kinematics["moving"] = moving
 
-            self.vehicles[vehicle_color]["kinematics"]["speed_m_s"] = speed_m_s
-            self.vehicles[vehicle_color]["kinematics"]["veh_traj_total_time"] = veh_traj_total_time
-            self.vehicles[vehicle_color]["kinematics"]["time_stamp"] = time_stamp
+        moving_colors = [c for c in self.vehicles if self.vehicles[c]["kinematics"]["moving"]]
+        longest = max((self.vehicles[c]["kinematics"]["distance_to_impact"] for c in moving_colors), default=0.0)
+        # Time from passing the sketch start to the collision, the same for every vehicle
+        cruise_time = longest / base_speed_m_s if longest > 0 else 0.0
 
-            print("vehicle ", vehicle_color)
-            print((primary_arc_length, len(distortory_trajectory), speed_m_s, veh_traj_total_time, time_stamp))
+        for vehicle_color in self.vehicles:
+            kinematics = self.vehicles[vehicle_color]["kinematics"]
+            distance = kinematics["distance_to_impact"]
+            if kinematics["moving"] and distance > 0 and cruise_time > 0:
+                speed_m_s = distance / cruise_time
+            elif kinematics["moving"]:
+                # Already at its impact position at the sketch start: keep the base speed
+                speed_m_s = base_speed_m_s
+            else:
+                speed_m_s = 0.0
+            kinematics["speed_m_s"] = speed_m_s
+
+        fastest = max((self.vehicles[c]["kinematics"]["speed_m_s"] for c in moving_colors), default=0.0)
+        runup_time = fastest / RUNUP_ACCELERATION_M_S2
+        time_to_impact = runup_time + cruise_time
+
+        for vehicle_color in self.vehicles:
+            kinematics = self.vehicles[vehicle_color]["kinematics"]
+            trajectory = self.vehicles[vehicle_color]["trajectories"]["simulation_trajectory"]
+            speed_m_s = kinematics["speed_m_s"]
+            kinematics["runup_time"] = runup_time
+            kinematics["time_to_impact"] = time_to_impact
+            if kinematics["moving"]:
+                self._buildRunUp(vehicle_color, trajectory, speed_m_s, runup_time)
+            else:
+                kinematics["runup_length"] = 0.0
+                kinematics["drive_path"] = []
+                kinematics["drive_s"] = []
+                kinematics["impact_s"] = 0.0
+                kinematics["spawn_point"] = None
+                kinematics["spawn_heading"] = None
+            kinematics["veh_traj_total_time"] = (timeAlongRunUp(kinematics["drive_s"][-1], speed_m_s, runup_time)
+                                                 if kinematics["drive_s"] else 0.0)
+            print("vehicle {}: distance to impact = {:.2f} m, speed = {:.2f} m/s ({:.1f} km/h), run-up = {:.1f} m, "
+                  "time to impact = {:.2f} s".format(vehicle_color, kinematics["distance_to_impact"], speed_m_s,
+                                                     speed_m_s * 3.6, kinematics["runup_length"], time_to_impact))
 
         timestamp_1 = time.time()
-        # print("time take = ", timestamp_1-timestamp_0)  ####  The time is always 0.0, empirically tested.
         self.time_efficiency["time_stamp_traj"] = timestamp_1-timestamp_0
 
+    def _buildRunUp(self, vehicle_color, trajectory, speed_m_s, runup_time):
+        """
+        Builds the vehicle's drive path: a straight run-up behind its sketch start (along its initial
+        heading), followed by its trajectory from the sketch start on. drive_s holds each node's distance
+        from the beginning of the run-up, where the vehicle spawns.
+        """
+        kinematics = self.vehicles[vehicle_color]["kinematics"]
+        start_index = kinematics["start_index"]
+        cumulative = kinematics["cumulative_arc_length"]
+        start_point = np.asarray(trajectory[start_index][:2], dtype=float)
+        ahead = np.asarray(trajectory[min(start_index + 2, len(trajectory) - 1)][:2], dtype=float)
+        path_heading = (ahead - start_point) / np.linalg.norm(ahead - start_point)
+        # Run up along the vehicle's heading as drawn in its first snapshot, so that it passes its sketch
+        # start oriented as sketched (CRISCE scores the initial orientation within 2 degrees). This uses the
+        # spawn rotation of the original CRISCE: a yaw of g = -angle - 90 degrees faces (-sin g, -cos g).
+        yaw = np.radians(-self.vehicles[vehicle_color]["vehicle_info"]["0"]["angle_of_car"] - 90)
+        heading = np.array([-np.sin(yaw), -np.cos(yaw)])
+        if heading @ path_heading < np.cos(np.radians(45)):
+            heading = path_heading  # sketch angle inconsistent with the path: follow the path instead
+        runup_length = speed_m_s * runup_time / 2  # distance covered while accelerating uniformly from rest
+
+        n_nodes = max(3, int(np.ceil(runup_length / RUNUP_NODE_SPACING_M)))
+        drive_path, drive_s = list(), list()
+        for k in range(n_nodes):
+            s = runup_length * k / n_nodes
+            point = start_point - heading * (runup_length - s)
+            drive_path.append([float(point[0]), float(point[1])])
+            drive_s.append(float(s))
+        for i in range(start_index, len(trajectory)):
+            drive_path.append([float(trajectory[i][0]), float(trajectory[i][1])])
+            drive_s.append(float(runup_length + cumulative[i] - cumulative[start_index]))
+
+        kinematics["runup_length"] = float(runup_length)
+        kinematics["drive_path"] = drive_path
+        kinematics["drive_s"] = drive_s
+        kinematics["impact_s"] = float(runup_length + kinematics["distance_to_impact"])
+        kinematics["spawn_point"] = drive_path[0]
+        kinematics["spawn_heading"] = [float(heading[0]), float(heading[1])]
 
     def convertingToScriptFormat(self):
-        """ Converting the trajectory to script format script format"""
+        """
+        Converts the drive paths (run-up + trajectory) to AI scripts. Each node's time follows the
+        vehicle's speed profile: uniform acceleration during the run-up, then constant speed.
+        """
         t0 = time.time()
-        
-        start_time = 0 # 0.4
         for vehicle_color in self.vehicles:
+            kinematics = self.vehicles[vehicle_color]["kinematics"]
             script = []
-            ref_color = ["red", "blue"]
-            ref_color.remove(vehicle_color)
-            ref_color = ref_color[0]
-
-            distorted_trajectory    = self.vehicles[vehicle_color]["trajectories"]["simulation_trajectory"]
-            prim_arc_len            = self.vehicles[vehicle_color]["kinematics"]["arc_length"]
-            ref_arc_len             = self.vehicles[ref_color]["kinematics"]["arc_length"]
-            prim_veh_total_time     = self.vehicles[vehicle_color]["kinematics"]["veh_traj_total_time"]
-            ref_veh_total_time      = self.vehicles[ref_color]["kinematics"]["veh_traj_total_time"]
-            time_stamp              = self.vehicles[vehicle_color]["kinematics"]["time_stamp"]
-
-            # delay       = max(prim_veh_total_time, ref_veh_total_time) - min(prim_veh_total_time, ref_veh_total_time)
-            delay = abs(min(prim_veh_total_time, ref_veh_total_time) - max(prim_veh_total_time, ref_veh_total_time))
-            # delay = 0
-            
-            print("delay between vehicles   = ", delay)
-            # if abs(prim_arc_len - ref_arc_len) < 10:
-            #     delay += 0.10
-            if max(prim_veh_total_time, ref_veh_total_time) > 1.6:
-                # delay += delay * 0.50
-                if abs(prim_arc_len - ref_arc_len) < 10:
-                    delay += delay * 0.30
-                else:
-                    # delay = delay * 0.70
-                    None
-            else:
-                if abs(prim_arc_len - ref_arc_len) < 10:
-                    delay += delay * 0.20
-                else:
-                    # delay = delay * 0.70
-                    None
-            
-            # per_arc = min(prim_arc_len , ref_arc_len) / max(prim_arc_len , ref_arc_len)
-            # print("% difference between trajectories = ", per_arc)
-            # if max(prim_arc_len, ref_arc_len) / min(prim_arc_len, ref_arc_len) > 1.8:
-            #     delay = delay * 0.7
-            
-            # # Difference in the arc length of the trajectories divided by speed in m/s  ==> delay of vehicle with smaller trajectory
-            # diff_arc_len_time       = abs(prim_arc_len - ref_arc_len) / self.vehicles[vehicle_color]["kinematics"]["speed_m_s"]
-            # if diff_arc_len_time > 1:
-            #     diff_arc_len_time = diff_arc_len_time * 0.80
-            
-            # if abs(prim_arc_len - ref_arc_len) > 10:
-            #     if diff_arc_len_time > 2:
-            #         diff_arc_len_time = diff_arc_len_time * 0.40
-            #     else:
-            #         diff_arc_len_time = diff_arc_len_time * 0.70
-            
-            
-            print("Adjusted delay = ", delay)
-            # print("delay between last waypoint and crash point  =", delay_last_point)
-            # print("prim_arc_len > ref_arc_len = ", prim_arc_len > ref_arc_len)
-            
-            for i, traj_point in enumerate(distorted_trajectory):
-                if prim_arc_len > ref_arc_len:
-                    node = {
-                        'x': traj_point[0],
-                        'y': traj_point[1],
-                        'z': 0,
-                        "t": i * time_stamp + start_time,
-                    }
-                else:
-                    node = {
-                        'x': traj_point[0],
-                        'y': traj_point[1],
-                        'z': 0,
-                        "t": i * (time_stamp) + start_time +  delay # + diff_arc_len_time, #+ delay_last_point,
-                    }
-
-                script.append(node)
-
+            for point, s in zip(kinematics["drive_path"], kinematics["drive_s"]):
+                script.append({
+                    'x': point[0],
+                    'y': point[1],
+                    'z': 0,
+                    't': timeAlongRunUp(s, kinematics["speed_m_s"], kinematics["runup_time"]),
+                })
             self.vehicles[vehicle_color]["trajectories"]["script_trajectory"] = script
-            # print("Vehicle first control point = ", script[0])
 
         t1 = time.time()
-        # print("time take = ", t1-t0)
         script_traj = t1-t0
         self.time_efficiency["script_traj"] = script_traj + self.time_efficiency["time_stamp_traj"] + self.time_efficiency["time_stamp_traj"]
-        
-        
+
     def computeDebugTrajectories(self):
         for vehicle_color in self.vehicles:
             debug_trajectory = list()

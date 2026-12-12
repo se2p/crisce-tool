@@ -165,13 +165,23 @@ def cli(ctx, log_to, debug):
               help="Home folder of the BeamNG.research simulator")
 @click.option('--beamng-user', required=True, type=click.Path(exists=True), multiple=False,
               help="User folder of the BeamNG.research simulator")
+@click.option('--speed-multiplier', required=False, type=click.FloatRange(min=0, min_open=True), default=1.0,
+              show_default=True,
+              help="Scales the vehicles' speeds. At 1.0 the vehicle with the longer path to the collision point "
+                   "drives at 34 mi/h; the other vehicle's speed is set so that both reach the collision point "
+                   "at the same time.")
+@click.option('--crash-timeout', required=False, type=click.FloatRange(min=0, min_open=True), default=10.0,
+              show_default=True,
+              help="Stop the simulation if the vehicles have not crashed and halted this many simulated seconds "
+                   "after the estimated crash time.")
 #
 # TODO This is not working right now, I suspect we need the CSV in any case !
 # @click.option('--validate', is_flag=True, default=False, show_default='Disabled',
 #              help="If activate a file named external.csv containing the expected impact must be provided in the accident folder."
 #                   "This file contains the data necerrary to validate the generated simulation")
 @click.pass_context
-def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_user):
+def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_user, speed_multiplier,
+             crash_timeout):
     # Pass the context of the command down the line
     ctx.ensure_object(dict)
 
@@ -225,7 +235,7 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
 
         car = Car()
         roads = Roads()
-        kinematics = Kinematics()
+        kinematics = Kinematics(speed_multiplier=speed_multiplier)
         pre_process = Pre_Processing()
 
         sketch_image_path = sketch
@@ -274,7 +284,8 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
                                 car_length_sim=car_length_sim, sketch_type_external=sketch_type_external,
                                 height=height, width=width,
                                 crash_impact_model=crash_impact_model,
-                                sampling_frequency=5)
+                                sampling_frequency=5,
+                                crash_timeout=crash_timeout)
 
         logger.info("Generation Ends")
 
@@ -305,8 +316,8 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
         # fig.savefig(simulation.output_folder + ".jpg", bbox_inches='tight')
         plt.close()
 
-        # This also requires the road, so cannot be called before the end of the simulation
-        simulation.plotSimulationCrashSketch()
+        # initiateDrive() also records the vehicles' initial state (plotSimulationCrashSketch) once the
+        # run-up has brought them to their sketch start positions
         simulation.initiateDrive()
 
         logger.info("Execution Ends")
@@ -414,7 +425,13 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
                "crash_IOU": {"red": simulation.log["vehicles"]["red"]["crash_veh_IOU"],
                              "blue": simulation.log["vehicles"]["blue"]["crash_veh_IOU"]},
                "simulation_accuracy": simulation.log["simulation_accuracy"],
-               "total_time": simulation.log["total_time"]}
+               "total_time": simulation.log["total_time"],
+               "speed_multiplier": speed_multiplier,
+               "planned_speed_m_s": {color: vehicles[color]["kinematics"]["speed_m_s"] for color in vehicles},
+               "planned_time_to_impact_s": vehicles["red"]["kinematics"]["time_to_impact"],
+               "runup_time_s": vehicles["red"]["kinematics"]["runup_time"],
+               "runup_length_m": {color: vehicles[color]["kinematics"]["runup_length"] for color in vehicles},
+               "planned_impact_point": {color: vehicles[color]["kinematics"]["impact_point"] for color in vehicles}}
 
         with open(os.path.join(output_folder, "summary.json"), 'w') as fp:
             json.dump(log, fp, indent=1)

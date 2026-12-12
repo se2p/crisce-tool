@@ -15,7 +15,8 @@ class Simulation():
 
     def __init__(self, vehicles, roads, lane_nodes, kinematics, time_efficiency, output_folder,
                  car_length, car_width, car_length_sim, sketch_type_external, height, width,
-                 crash_impact_model, sampling_frequency=10, socket_timeout=300.0, crash_timeout=10.0):
+                 crash_impact_model, sampling_frequency=10, socket_timeout=300.0, crash_timeout=10.0,
+                 sensor_recorder=None):
         self.crash_analysis_log = dict()
         self.crash_analysis_log["vehicles"] = dict()
         self.crash_analysis_log["roads"] = dict()
@@ -44,6 +45,8 @@ class Simulation():
         # initiateDrive() gives up when the vehicles have not crashed this many simulated seconds
         # after the estimated crash time (Kinematics' time_to_impact)
         self.crash_timeout = crash_timeout
+        # Optional SensorRecorder (IMU / LiDAR / camera dataset); None disables sensor recording
+        self.sensor_recorder = sensor_recorder
 
     def setupBeamngSimulation(self, file, beamng_port, beamng_home, beamng_user):
         t0 = time.time()
@@ -512,10 +515,20 @@ class Simulation():
         # advances the simulation by exactly n steps while it is paused. Pausing *before* sending
         # the scripts and velocities makes both vehicles start at the same simulated instant;
         # otherwise the simulation keeps running in real time between the commands.
-        self.bng.settings.set_steps_per_second(160)
+        physics_steps_per_second = 160
+        self.bng.settings.set_steps_per_second(physics_steps_per_second)
         self.bng.settings.set_deterministic()
         self.bng.control.pause()
         self.bng.ui.display_message("Drive Initiated !!!")
+
+        # Physics steps between two loop iterations. With sensor recording, every iteration is one sensor
+        # sample, so the stepping follows the requested sensor rate (e.g. 160 / 20 Hz = 8 steps).
+        steps_per_iteration = self.sampling_frequency
+        if self.sensor_recorder is not None:
+            steps_per_iteration = self.sensor_recorder.stepsPerSample(physics_steps_per_second)
+            self.sensor_recorder.attach(self.bng, {"red": vehicle_red, "blue": vehicle_blue})
+            print("Recording sensors {} at {:.2f} Hz ({} physics steps per sample)".format(
+                ", ".join(self.sensor_recorder.sensors), self.sensor_recorder.effectiveHz, steps_per_iteration))
 
         # Script nodes are {'x', 'y', 'z', 't'} dicts in world coordinates, 't' in seconds from now
         if (len(self.vehicles["red"]["snapshots"]) > 1):
@@ -596,7 +609,7 @@ class Simulation():
                 if not recording:
                     if sim_start_time is None:
                         sim_start_time = red_sensors["timer"]["time"]
-                    self.bng.control.step(self.sampling_frequency)
+                    self.bng.control.step(steps_per_iteration)
                     continue
 
                 red_bbox.append(self.getBboxRect(vehicle_red)[0])
@@ -615,10 +628,14 @@ class Simulation():
                 positions_blue.append(pos_b)
                 sim_time_red.append(red_sensors["timer"]["time"])
                 sim_time_blue.append(blue_sensors["timer"]["time"])
+                if self.sensor_recorder is not None:
+                    self.sensor_recorder.poll(red_sensors["timer"]["time"])
                 if (red_sensors["damage"]["damage"] != 0 or blue_sensors["damage"]["damage"] != 0):
                     print("crashed !!!")
                     if (wheelspeed_r < 7 or wheelspeed_b < 7):
                         print("vehicles came to halt")
+                        if self.sensor_recorder is not None:
+                            self._recordPostCrashSensors(vehicle_red, vehicle_blue, steps_per_iteration)
                         break
 
                 if sim_start_time is None:
@@ -630,8 +647,10 @@ class Simulation():
                         "stopped the simulation at t = {:.2f} s".format(
                             "crashed but did not come to a halt" if crashed else "did not crash",
                             self.crash_timeout, estimated_crash_time, time_limit))
-                self.bng.control.step(self.sampling_frequency)
+                self.bng.control.step(steps_per_iteration)
         finally:
+            if self.sensor_recorder is not None:
+                self.sensor_recorder.detach()  # also when the drive failed: keep what was recorded
             if self.bng is not None and self.bng.connection is not None:
                 self.bng.control.resume()
 
@@ -652,12 +671,35 @@ class Simulation():
         self.crash_analysis_log["vehicles"]["red"]["sim_time"] = sim_time_red
         self.crash_analysis_log["vehicles"]["blue"]["sim_time"] = sim_time_blue
 
+    # Simulated seconds the sensors keep recording after CRISCE's drive ends (crash and halt), so that the
+    # dataset contains the impact and its aftermath; CRISCE ends the drive at the first contact when one
+    # vehicle stands still
+    SENSOR_POST_CRASH_S = 2.0
+
+    def _recordPostCrashSensors(self, vehicle_red, vehicle_blue, steps_per_iteration):
+        """
+        Keeps the simulation and the sensor recording running for SENSOR_POST_CRASH_S after the drive ended.
+        The damage is polled first and postCrashDamage() uses it, so CRISCE's evaluation is the same as without
+        sensor recording.
+        """
+        self._damage_at_halt = {color: self._pollVehicle(vehicle)
+                                for color, vehicle in (("red", vehicle_red), ("blue", vehicle_blue))}
+        start = self._damage_at_halt["red"]["timer"]["time"]
+        while True:
+            self.bng.control.step(steps_per_iteration)
+            now = self._pollVehicle(vehicle_red)["timer"]["time"]
+            self.sensor_recorder.poll(now)
+            if now - start >= self.SENSOR_POST_CRASH_S:
+                break
+        print("Recorded sensors for {:.2f} s after the crash".format(now - start))
+
     def postCrashDamage(self):
         t0 = time.time()
         is_crashed = False
+        damage_at_halt = getattr(self, "_damage_at_halt", None)
         for vehicle_color in self.vehicles:
             vehicle = self.crash_analysis_log["vehicles"][vehicle_color]["vehicle"]
-            vehicle_sensor = self._pollVehicle(vehicle)
+            vehicle_sensor = damage_at_halt[vehicle_color] if damage_at_halt else self._pollVehicle(vehicle)
             if (vehicle_sensor["damage"]["damage"] > 0):
                 is_crashed = True
                 # crash_analysis_log["vehicles"][vehicle_color]["simulation_damage"] = dict()

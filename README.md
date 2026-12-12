@@ -146,6 +146,16 @@ Options:
                                 crashed and halted this many simulated seconds
                                 after the estimated crash time.  [default:
                                 10.0; x>0]
+  --enable-sensors              Record an IMU / LiDAR / camera dataset from
+                                both vehicles to
+                                <output>/sensors/<vehicle_id>/.
+  --sensors TEXT                Comma-separated sensors to record with
+                                --enable-sensors, from: imu,lidar,camera.
+                                [default: imu,lidar,camera]
+  --sensor-hz INTEGER RANGE     Sensor sampling rate (Hz).  [default: 20;
+                                1<=x<=160]
+  --camera-resolution TEXT      Camera image size as WIDTHxHEIGHT.  [default:
+                                640x480]
   --help                        Show this message and exit.
 ```
 
@@ -183,6 +193,25 @@ CRISCE sets the speed of each vehicle so that both reach their position in the c
 The run-up is not part of the evaluation: the drive is recorded from the moment both vehicles have passed their sketch start, and each vehicle's initial position and orientation are taken when it passes its sketch start. Because the vehicles are moving at that point, the initial orientation is a real measurement (CRISCE requires it to be within 2° of the sketch); in the original CRISCE the vehicles were spawned at the sketch angle, so this criterion was always met. Scores are therefore not directly comparable with the original tool. Multipliers above about 2.0 make the AI drivers lose precision at the resulting speeds and lead to more missed collisions.
 
 `summary.json` additionally reports `speed_multiplier`, `planned_speed_m_s`, `planned_time_to_impact_s`, `planned_impact_point`, `runup_time_s` and `runup_length_m`.
+
+### Sensor dataset
+
+With `--enable-sensors`, CRISCE attaches BeamNG.tech sensors to both vehicles and writes a dataset to `<output>/sensors/<vehicle_id>/`:
+
+| File | Content |
+|---|---|
+| `imu.csv` | `timestamp, accel_x/y/z` (m/s², raw, without gravity), `gyro_x/y/z` (rad/s), `pos_x/y/z` (world, m) from an `AdvancedIMU` near the centre of mass |
+| `lidar/frame_0001.npy` | `(N, 3)` float32 point cloud in world coordinates (m), from a 360° `Lidar` above the roof (shared memory, not visualised) |
+| `camera_rgb/frame_0001.png` | RGB image from a forward `Camera` behind the windscreen |
+| `camera_depth/frame_0001.npy` | `(H, W)` float32 depth buffer as BeamNGpy returns it: in [0, 1], increasing with distance but **not in metres** (use the LiDAR for metric distances) |
+| `frames.csv` | simulation time of each LiDAR/camera frame |
+| `sensor_metadata.json` | sensor mounting (`pos`, `dir`, `up` in the vehicle frame: +Z up, −Y forward), camera intrinsics, LiDAR settings, sampling rates, peak g-force and CRISCE's crash metrics |
+
+- LiDAR and camera frames are taken every `160 / --sensor-hz` physics steps, rounded to a whole number of steps: 20 Hz gives exactly 20 Hz; rates that don't divide 160 are approximated, and the effective rate is in the metadata. While recording, the simulation advances at this rate rather than CRISCE's usual 5 steps.
+- The IMU samples at **1 kHz** regardless of `--sensor-hz`, because crash pulses last only tens of milliseconds; all samples are written to `imu.csv`.
+- All timestamps share the simulation timer used for `sim_time` in `summary.json`.
+- Recording starts when both vehicles pass their sketch start (after the run-up) and continues **2 s after the crash**: CRISCE ends its own drive at the first contact when one vehicle stands still, which would otherwise cut off the impact. The damage is read when CRISCE's drive ends, so this extra time does not change the evaluation.
+- A run at the defaults (3 sensors, 20 Hz, 640×480) writes about 120 MB per vehicle; most of it is depth buffers.
 
 ### Reporting
 

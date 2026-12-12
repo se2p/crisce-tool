@@ -17,6 +17,7 @@ from roads import Roads
 from car import Car
 from kinematics import Kinematics
 from simulation import Simulation
+from sensor_recorder import SensorRecorder, parseSensorList, parseResolution, AVAILABLE_SENSORS
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -153,6 +154,14 @@ def cli(ctx, log_to, debug):
     setup_logging(log_to, debug)
 
 
+def _parseOption(parser, param, value):
+    """ Turns a ValueError of a parser into a click usage error for the option. """
+    try:
+        return parser(value)
+    except ValueError as error:
+        raise click.BadParameter(str(error), param=param)
+
+
 @cli.command()
 @click.option('--accident-sketch', required=True, type=click.Path(exists=True), multiple=False,
               help="Input accident sketch for generating the simulation")
@@ -174,6 +183,17 @@ def cli(ctx, log_to, debug):
               show_default=True,
               help="Stop the simulation if the vehicles have not crashed and halted this many simulated seconds "
                    "after the estimated crash time.")
+@click.option('--enable-sensors', is_flag=True, default=False,
+              help="Record an IMU / LiDAR / camera dataset from both vehicles to <output>/sensors/<vehicle_id>/.")
+@click.option('--sensors', 'sensor_names', required=False, default=",".join(AVAILABLE_SENSORS), show_default=True,
+              callback=lambda ctx, param, value: _parseOption(parseSensorList, param, value),
+              help="Comma-separated sensors to record with --enable-sensors, from: " + ",".join(AVAILABLE_SENSORS) + ".")
+@click.option('--sensor-hz', required=False, type=click.IntRange(min=1, max=160), default=20, show_default=True,
+              help="Sensor sampling rate (Hz). The simulation runs at 160 physics steps per second, so the effective "
+                   "rate is 160 divided by a whole number of steps (e.g. 20 Hz = every 8 steps).")
+@click.option('--camera-resolution', required=False, default="640x480", show_default=True,
+              callback=lambda ctx, param, value: _parseOption(parseResolution, param, value),
+              help="Camera image size as WIDTHxHEIGHT.")
 #
 # TODO This is not working right now, I suspect we need the CSV in any case !
 # @click.option('--validate', is_flag=True, default=False, show_default='Disabled',
@@ -181,7 +201,7 @@ def cli(ctx, log_to, debug):
 #                   "This file contains the data necerrary to validate the generated simulation")
 @click.pass_context
 def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_user, speed_multiplier,
-             crash_timeout):
+             crash_timeout, enable_sensors, sensor_names, sensor_hz, camera_resolution):
     # Pass the context of the command down the line
     ctx.ensure_object(dict)
 
@@ -285,7 +305,11 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
                                 height=height, width=width,
                                 crash_impact_model=crash_impact_model,
                                 sampling_frequency=5,
-                                crash_timeout=crash_timeout)
+                                crash_timeout=crash_timeout,
+                                sensor_recorder=SensorRecorder(output_folder, sensors=sensor_names,
+                                                               sensor_hz=sensor_hz,
+                                                               camera_resolution=camera_resolution)
+                                if enable_sensors else None)
 
         logger.info("Generation Ends")
 
@@ -435,6 +459,15 @@ def generate(ctx, accident_sketch, dataset_name, output_to, beamng_home, beamng_
 
         with open(os.path.join(output_folder, "summary.json"), 'w') as fp:
             json.dump(log, fp, indent=1)
+
+        if simulation.sensor_recorder is not None:
+            crash_metrics = {key: log[key] for key in (
+                "simulated_impact", "quality_of_env", "quality_of_crash", "quality_of_traj", "simulation_accuracy",
+                "crash_disp_error", "crash_IOU", "speed_multiplier", "planned_speed_m_s", "planned_time_to_impact_s",
+                "planned_impact_point")}
+            crash_metrics["vehicle_part_damage"] = {color: simulation.crash_analysis_log["vehicles"][color].get("simulation_damage")
+                                               for color in ("red", "blue")}
+            simulation.sensor_recorder.writeMetadata(crash_metrics)
 
     finally:
         if simulation is not None:
